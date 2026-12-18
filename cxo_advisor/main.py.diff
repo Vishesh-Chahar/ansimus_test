@@ -1,0 +1,613 @@
+--- cxo_advisor/main.py.orig	2026-11-24 10:14:21.025246000 +0000
++++ cxo_advisor/main.py	2026-11-24 20:42:55.203776000 +0000
+@@ -61,6 +61,10 @@
+ 
+ from magma_memory import get_workspace_memory, WorkspaceMemory
+ from agent_graph import build_agent_graph, AgentDeps
++import hashlib
++import meridian_data
++import meridian_engine
++MERIDIAN = None  # the Meridian runtime, set in PART 9 once the API is installed; tools check for None
+ 
+ try:
+     from dotenv import load_dotenv
+@@ -139,6 +143,8 @@
+ PDF_DIR    = BASE_DIR / "pdfs"
+ CAUSAL_DIR = BASE_DIR / "causal_results"
+ DB_PATH    = BASE_DIR / "memory.db"
++MERIDIAN_DB = BASE_DIR / "meridian.db"
++SEC_TICKERS = ["DDOG", "SNOW", "HUBS", "ESTC"]  # the reference data; Meridian entities are added beside it, never mixed into it
+ for d in [CSV_DIR, PDF_DIR, CAUSAL_DIR]:
+     d.mkdir(parents=True, exist_ok=True)
+ 
+@@ -749,6 +755,8 @@
+     growth_rate: Optional[float] = Field(None, ge=-1.0, le=10.0)
+     sales_marketing_spend: Optional[float] = Field(None, ge=0)
+     rd_spend: Optional[float] = Field(None, ge=0)
++    cost_of_revenue: Optional[float] = Field(None, ge=0)      # manufacturing: lets cost of revenue be moved on its own
++    operating_expenses: Optional[float] = Field(None, ge=0)   # R&D + S&M + G&A
+ 
+ class MacroInputs(BaseModel):
+     base_interest_rate: Optional[float] = Field(None, ge=0.0, le=0.20)
+@@ -765,12 +773,18 @@
+     "macro": set(MacroInputs.model_fields.keys()),
+ }
+ 
++# (test, message, severity). "hard" rules protect the arithmetic and can NEVER be forced; "soft" rules are
++# judgement calls that a person may override with a stated reason (see /engine override_reason).
+ GUARDRAIL_RULES = [
+     (lambda i: i.get("customer_score", 50) > 70 and i.get("support_load", 0) > 20,
+-     "High satisfaction with very high support load is contradictory"),
+-    (lambda i: i.get("win_rate", 0.25) > 0.60, "Win rate above 60% is implausible for B2B SaaS"),
+-    (lambda i: i.get("discount_rate", 0) > 0.35, "Discount above 35% destroys unit economics"),
+-    (lambda i: i.get("growth_rate", 0) > 3.0, "Growth rate above 300% is outside calibration range"),
++     "High satisfaction with very high support load is contradictory", "soft"),
++    (lambda i: i.get("win_rate", 0.25) > 0.60, "Win rate above 60% is unusual for a B2B sale", "soft"),
++    (lambda i: i.get("discount_rate", 0) > 0.35, "Discount above 35% erodes margin", "soft"),
++    (lambda i: i.get("price_change", 0) > 0.12, "A price rise above 12% usually needs evidence of customer tolerance", "soft"),
++    (lambda i: i.get("growth_rate", 0) > 3.0, "Growth rate above 300% is outside calibration range", "hard"),
++    (lambda i: bool(i.get("total_revenue")) and i.get("cost_of_revenue") is not None
++               and not 0.05 <= i["cost_of_revenue"] / i["total_revenue"] <= 1.2,
++     "Cost of revenue outside 5%-120% of revenue is not a plausible cost structure", "hard"),
+ ]
+ 
+ def _coerce_numeric(v):
+@@ -786,8 +800,15 @@
+     return v
+ 
+ def check_guardrails(inputs: dict, force: bool = False):
+-    messages = [msg for fn, msg in GUARDRAIL_RULES if fn(inputs)]
+-    return (not messages or force), messages
++    """Returns (ok, messages). Soft rules can be overridden with force; hard rules never can."""
++    hard = [m for fn, m, sev in GUARDRAIL_RULES if sev == "hard" and fn(inputs)]
++    soft = [m for fn, m, sev in GUARDRAIL_RULES if sev == "soft" and fn(inputs)]
++    if hard:
++        return False, hard + soft
++    return (not soft or force), soft
++
++def guardrails_forceable(inputs: dict) -> bool:
++    return not any(sev == "hard" and fn(inputs) for fn, _, sev in GUARDRAIL_RULES)
+ 
+ def _sanitise_engine_inputs(engine: str, raw_inputs: dict):
+     coerced = {k: _coerce_numeric(v) for k, v in raw_inputs.items()}
+@@ -828,16 +849,24 @@
+             "causal_chain": "satisfaction→churn→GRR→NRR"}
+ 
+ def _run_operating(inp: dict) -> dict:
+-    rev, opex = inp.get("total_revenue", 5e6), inp.get("total_costs", None)
+-    opex = opex if opex is not None else rev * 0.85
++    rev = inp.get("total_revenue", 5e6)
++    cogs, opx = inp.get("cost_of_revenue"), inp.get("operating_expenses")
++    if cogs is not None or opx is not None:
++        opex = (cogs or 0) + (opx or 0)          # v2: cost of revenue and operating expenses are separate levers
++    else:
++        opex = inp.get("total_costs")
++        opex = opex if opex is not None else rev * 0.85
+     growth = inp.get("growth_rate", 0.30)
+     ebitda = rev - opex
+     margin = ebitda / rev if rev else 0
+     fcf = ebitda * 0.79 + rev * 0.03 - rev * 0.04
+-    return {"method": "manual_dag",
+-            "outputs": {"operating_profit": round(ebitda), "operating_margin": round(margin, 4),
+-                        "free_cash_flow": round(fcf), "rule_of_40_score": round(growth*100 + margin*100, 1)},
+-            "explanation": (f"Rev ${rev/1e6:.1f}M − Costs ${opex/1e6:.1f}M → margin {margin:.1%} → "
++    outputs = {"operating_profit": round(ebitda), "operating_margin": round(margin, 4),
++               "free_cash_flow": round(fcf), "rule_of_40_score": round(growth*100 + margin*100, 1)}
++    if cogs is not None and rev:
++        outputs["gross_margin"] = round((rev - cogs) / rev, 4)
++        outputs["cost_of_revenue_pct"] = round(cogs / rev, 4)
++    return {"method": "manual_dag", "outputs": outputs,
++            "explanation": (f"Rev {rev/1e6:.1f}M − Costs {opex/1e6:.1f}M → margin {margin:.1%} → "
+                              f"Rule-of-40 {growth*100+margin*100:.0f}."),
+             "causal_chain": "revenue−costs→operating profit→margin→FCF"}
+ 
+@@ -873,7 +902,7 @@
+         return {"error": str(e), "method": "rejected_by_validation"}
+     ok, warnings_list = check_guardrails(inp, force=force)
+     if not ok:
+-        return {"method": "rejected_by_guardrail", "warnings": warnings_list,
++        return {"method": "rejected_by_guardrail", "warnings": warnings_list, "forceable": guardrails_forceable(inp),
+                 "explanation": f"Inputs failed guardrails: {'; '.join(warnings_list)}"}
+     try:
+         result = runner(inp)
+@@ -957,6 +986,16 @@
+ 
+ _SQL_CONN: Optional[sqlite3.Connection] = None
+ 
++def reset_sql_conn() -> None:
++    """Drop the cached in-memory SQL database so newly written CSVs (an ingest) become queryable."""
++    global _SQL_CONN
++    if _SQL_CONN is not None:
++        try:
++            _SQL_CONN.close()
++        except Exception:
++            pass
++    _SQL_CONN = None
++
+ def get_sql_conn() -> sqlite3.Connection:
+     global _SQL_CONN
+     if _SQL_CONN is None:
+@@ -1113,7 +1152,9 @@
+ 
+ import re
+ 
+-VALID_COMPANIES = ["DDOG", "SNOW", "HUBS", "ESTC"]
++VALID_COMPANIES = ["DDOG", "SNOW", "HUBS", "ESTC"]      # extended in place when a business is ingested
++TOOL_COMPANY_ENUM = ["DDOG", "SNOW", "HUBS", "ESTC", "ALL"]
++COMPANY_ALIASES: Dict[str, str] = {}              # lower-case alias -> canonical entity name
+ VALID_ENGINES   = ["commercial", "persistence", "operating", "macro"]
+ 
+ # Loose/colloquial terms users type -> the set of real columns they could mean.
+@@ -1121,6 +1162,10 @@
+     "spend":      ["SM_Spend", "RD_Spend", "GA_Spend", "Total_OpEx"],
+     "margin":     ["GrossMargin_pct", "OpMargin_pct", "FCF_Margin_pct"],
+     "growth":     ["YoY_Rev_Growth"],
++    "cost of revenue": ["CostOfRevenue_000s", "GrossMargin_pct"],
++    "cogs":       ["CostOfRevenue_000s", "GrossMargin_pct"],
++    "price":      ["Avg_Price_Index"],
++    "satisfaction": ["NPS"],
+     "efficiency": ["SM_Efficiency", "Rule_of_40"],
+     "retention":  ["NRR_pct"],
+     "headcount":  ["Headcount", "Rev_per_HC"],
+@@ -1128,25 +1173,39 @@
+ }
+ 
+ # Common finance shorthand that ISN'T actually a column in this dataset.
+-UNSUPPORTED_METRICS = ["cac", "ltv", "arr", "mrr", "churn", "tam", "burn multiple"]
++UNSUPPORTED_METRICS = ["cac", "ltv", "arr", "mrr", "churn", "tam", "burn multiple",
++                       "oee", "downtime", "scrap rate", "yield", "takt time", "throughput"]   # manufacturing measures nobody feeds in yet
+ 
+-_PERIOD_RE        = re.compile(r'\b(FY)?\s?(\d{2,4})[\s-]?Q([1-4])\b', re.IGNORECASE)
++_PERIOD_RE        = re.compile(r'\b(?:(FY)?\s?(\d{2,4})[\s-]?Q([1-4])|(\d{4})-(0[1-9]|1[0-2]))\b', re.IGNORECASE)
++_MONTH_NAME_RE    = re.compile(r'\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(20\d\d)\b', re.IGNORECASE)
++_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+ _VAGUE_PRONOUN_RE = re.compile(r'\b(this|that|it|the company|the deal|the metric|these)\b', re.IGNORECASE)
+ 
+-# session_id -> {"original_message": str, "reason": str}  (in-memory; resets on restart)
+-_PENDING_CLARIFICATIONS: Dict[str, dict] = {}
++# session_id -> {"original_message": str, "reason": str}  (persisted in SQLite so a restart does not lose a pending question)
++_PENDING_CLARIFICATIONS = meridian_data.SqliteDict(MERIDIAN_DB, "pending_clarifications")
+ 
+ 
+ def _mentioned_companies(text: str) -> List[str]:
+-    return [c for c in VALID_COMPANIES if re.search(rf'\b{c}\b', text, re.IGNORECASE)]
++    found = [c for c in VALID_COMPANIES if re.search(rf'\b{re.escape(c)}\b', text, re.IGNORECASE)]
++    low = (text or "").lower()
++    for alias, canon in COMPANY_ALIASES.items():
++        if canon not in found and re.search(rf'\b{re.escape(alias)}\b', low):
++            found.append(canon)
++    return found
+ 
+ def _mentioned_periods(text: str) -> List[str]:
+-    return [f"{(m.group(1) or '').upper()}{m.group(2)}-Q{m.group(3)}" for m in _PERIOD_RE.finditer(text)]
++    """Quarters come back as 'FY23-Q1'/'2024-Q4', months as 'YYYY-MM' (also from 'Dec 2024')."""
++    out = []
++    for m in _PERIOD_RE.finditer(text):
++        out.append(f"{m.group(4)}-{m.group(5)}" if m.group(4) else f"{(m.group(1) or '').upper()}{m.group(2)}-Q{m.group(3)}")
++    for m in _MONTH_NAME_RE.finditer(text):
++        out.append(f"{m.group(2)}-{_MONTHS.index(m.group(1).lower()[:3]) + 1:02d}")
++    return out
+ 
+ 
+ # ── Agent 1: Entity (company) ambiguity — mirrors ECLAIR's entity-linking agent
+ def agent_entity_company(message: str, hist_text: str) -> dict:
+-    desc = "Resolves which company ticker(s) the query refers to among DDOG, SNOW, HUBS, ESTC."
++    desc = f"Resolves which company or companies the query refers to among {', '.join(VALID_COMPANIES)}."
+     if _mentioned_companies(message):
+         return {"name": "entity_company", "description": desc, "ambiguity_detected": False}
+     if _VAGUE_PRONOUN_RE.search(message) and not _mentioned_companies(hist_text):
+@@ -1192,6 +1251,10 @@
+     for co in companies:
+         df_co = df_real[df_real.Company == co]
+         for per in periods:
++            if re.fullmatch(r"\d{4}-\d{2}", per):      # a month: checked against the monthly Meridian data
++                if MERIDIAN is None or not MERIDIAN.has_period(co, per):
++                    gaps.append(f"{co} has no monthly records for {per}")
++                continue
+             norm = per.replace(" ", "").upper()
+             row = df_co[df_co.Period.str.replace(" ", "").str.upper() == norm]
+             if row.empty:
+@@ -1346,7 +1409,7 @@
+             "describe every quarter's number in your reply, just summarize the trend."),
+         "parameters": {"type": "object", "properties": {
+             "level": {"type": "string", "enum": ["level_1", "level_2", "level_3"]},
+-            "company": {"type": "string", "enum": ["DDOG", "SNOW", "HUBS", "ESTC", "ALL"], "default": "DDOG"},
++            "company": {"type": "string", "enum": TOOL_COMPANY_ENUM, "default": "DDOG"},
+             "treatment": {"type": "string", "default": "SM_Spend"},
+             "target": {"type": "string", "default": "Revenue"},
+             "intervention_pct": {"type": "number", "default": 20},
+@@ -1369,7 +1432,7 @@
+         }, "required": ["query"]}}},
+     {"type": "function", "function": {
+         "name": "sql_query",
+-        "description": "Query the real DDOG/SNOW/HUBS/ESTC quarterly data. Main table: real_all.",
++        "description": "Query data with SQL. real_all and ddog are SEC reference data (quarterly). After an ingest from AnsimusAi.data, meridian_monthly (monthly, one row per entity and month) and meridian_supplier_spend are also available.",
+         "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]}}},
+     {"type": "function", "function": {
+         "name": "pdf_search",
+@@ -1400,7 +1463,7 @@
+     treatment, target = args.get("treatment", "SM_Spend"), args.get("target", "Revenue")
+     iv_pct = float(args.get("intervention_pct", 20)) / 100
+     horizon = int(args.get("forecast_horizon", 8))
+-    df_co = df_real[df_real.Company == company].copy() if company != "ALL" else df_real.copy()
++    df_co = df_real[df_real.Company == company].copy() if company != "ALL" else df_real[df_real.Company.isin(SEC_TICKERS)].copy()
+     df_num = df_co.select_dtypes(include="number")
+     df_num = df_num.fillna(df_num.median())
+ 
+@@ -1459,7 +1522,7 @@
+ 
+ def dispatch_tool(name: str, args: dict, workspace_id: Optional[str] = None, chart_sink: Optional[dict] = None) -> str:
+     if name == "run_engine":
+-        r = run_engine(args.get("engine", "commercial"), args.get("inputs", {}), args.get("force_engine", False))
++        r = run_engine(args.get("engine", "commercial"), args.get("inputs", {}), False)   # the model can never force past a guardrail
+         return json.dumps(r, default=str)[:2500]
+     if name == "run_causal_pipeline":
+         return _run_causal_pipeline_tool(args, chart_sink=chart_sink)
+@@ -1507,12 +1570,18 @@
+         return run_sql_query(args.get("sql", ""))
+     if name == "pdf_search":
+         return search_pdf(args.get("query", ""), args.get("k", 4))
++    if name == "run_meridian_scenario":
++        return MERIDIAN.tool_scenario(args) if MERIDIAN else json.dumps({"error": "No business data ingested yet (POST /cxo/ingest)."})
++    if name == "explain_drivers":
++        return MERIDIAN.tool_drivers(args) if MERIDIAN else json.dumps({"error": "No business data ingested yet (POST /cxo/ingest)."})
+     return json.dumps({"error": f"Unknown tool: {name}"})
+ 
+ 
+-SYSTEM_PROMPT = """You are an expert B2B SaaS financial analyst and causal AI advisor.
+-You have access to real quarterly SEC data from DDOG, SNOW, HUBS, ESTC (2022–2024),
+-four prediction engines, and three levels of Pearl's Causal Hierarchy.
++SYSTEM_PROMPT = """You are an expert financial analyst and decision advisor for a manufacturing business.
++You have monthly company data ingested from AnsimusAi.data (tables meridian_monthly and meridian_supplier_spend),
++SEC quarterly reference data from DDOG, SNOW, HUBS, ESTC (2022–2024) for benchmarking only,
++four prediction engines (several calibrated on B2B SaaS, so treat them as direction-and-size tools),
++and three levels of Pearl's Causal Hierarchy.
+ 
+ CAUSAL REASONING PROTOCOL:
+ - Level 1 (Associational): static SCM + DoWhy — use for 'what drives Revenue?'
+@@ -1541,10 +1610,20 @@
+     table in your reply — a line chart rendering those exact points is shown automatically in the UI.
+     Just state the headline trend and the final-quarter figure in 1-2 sentences.
+ 
++12. For ANY forward-looking question about the ingested business (what happens if we switch supplier, change
++    price, cut cost, or simply "forecast the next months"), call run_meridian_scenario. An empty moves list gives the
++    no-change forecast. Always quote its confidence level and say what limits it.
++13. For "why did margin move" or "is this belief right" questions about the ingested business, call explain_drivers.
++    State plainly when it says a belief cannot be tested with the data.
++14. NEVER override a guardrail yourself. If a tool rejects an input, report the reason and suggest a realistic input.
++
+ RESPONSE FORMAT: concise → causal explanation → recommendation.
+ """
+ 
+ _groq_client = groq.Groq(api_key=GROQ_API_KEY) if (GROQ_LIB_OK and GROQ_API_KEY) else None
++if _groq_client is None:
++    print("⚠️  GROQ_API_KEY is not set (or the groq package is missing): /chat and /cxo/ask are disabled. "
++          "Engines, scenarios, drivers and workspaces still work.")
+ MAX_HISTORY, MAX_ROUNDS = 12, 8
+ 
+ _PROJECTION_INTENT_RE = re.compile(
+@@ -1556,16 +1635,37 @@
+ def _wants_quarterly_projection(text: str) -> bool:
+     return bool(_PROJECTION_INTENT_RE.search(text or ""))
+ 
++def _forced_tool_for(text: str) -> Optional[str]:
++    """Projection questions must use a real model, not the LLM's arithmetic. About an ingested business that is the
++    Meridian scenario tool (empty moves = no-change forecast); otherwise the SEC quarterly model."""
++    if not _wants_quarterly_projection(text):
++        return None
++    return "run_meridian_scenario" if _mentioned_companies(text) and any(c not in SEC_TICKERS for c in _mentioned_companies(text)) else "run_causal_pipeline"
++
+ MAGMA_DB = BASE_DIR / "magma_memory.db"
+ 
+ _KNOWN_COMPANIES = ["DDOG", "SNOW", "HUBS", "ESTC"]
+ 
++def _set_df_real(new_df) -> None:
++    global df_real
++    df_real = new_df
++
++def _refresh_company_vocab(names: List[str], aliases: Dict[str, str]) -> None:
++    """Called after an ingest: every place that lists companies (ambiguity checks, tool enum, memory entities) is updated in place."""
++    for lst in (VALID_COMPANIES, _KNOWN_COMPANIES):
++        for n in names:
++            if n not in lst:
++                lst.append(n)
++    TOOL_COMPANY_ENUM[:] = VALID_COMPANIES + ["ALL"]
++    COMPANY_ALIASES.update(aliases)
++
+ def _extract_known_entities(text: str) -> List[str]:
+     """Fast, LLM-free entity extraction against this app's small, known
+     vocabulary (companies, decision types, engines) — the paper needs an LLM
+     for open-domain NER; we don't, because our entity universe is fixed."""
+     text_l = (text or "").lower()
+     found = [c for c in _KNOWN_COMPANIES if c.lower() in text_l]
++    found += [canon for alias, canon in COMPANY_ALIASES.items() if alias in text_l and canon not in found]
+     found += [d for d in DECISION_LIBRARY if d.replace("_", " ") in text_l or d in text_l]
+     found += [e for e in ENGINE_ORDER if e in text_l]
+     return list(dict.fromkeys(found))  # de-dupe, keep order
+@@ -1619,7 +1719,7 @@
+             system_prompt=SYSTEM_PROMPT, ambiguity_check=run_eclair_ambiguity_check,
+             get_history=_create_sql_history if LANGCHAIN_OK else None,
+             csv_metadata=generate_csv_metadata, rule_context=get_rule_context,
+-            wants_projection=_wants_quarterly_projection, pending_clarifications=_PENDING_CLARIFICATIONS,
++            wants_projection=_wants_quarterly_projection, forced_tool=_forced_tool_for, pending_clarifications=_PENDING_CLARIFICATIONS,
+             get_memory=_get_ws_memory, consolidate_llm_infer=_consolidate_llm_infer,
+             entity_vocab_extractor=_extract_known_entities,
+             max_history=MAX_HISTORY, max_rounds=MAX_ROUNDS,
+@@ -1644,7 +1744,7 @@
+     if _groq_client is None:
+         return {"reply": "⚠️  Set GROQ_API_KEY in .env to enable agent chat.",
+                 "clarification_needed": False, "options": [], "reason": "",
+-                "committed": False, "revision": None, "chart": None}
++                "committed": False, "revision": None, "chart": None, "trace": []}
+ 
+     graph = _get_agent_graph()
+     result = graph.invoke({
+@@ -1659,6 +1759,7 @@
+         "committed": result.get("committed", False),
+         "revision": result.get("revision"),
+         "chart": result.get("chart"),
++        "trace": result.get("tool_trace", []),
+     }
+ 
+ 
+@@ -1674,7 +1775,7 @@
+     l1_eval = l1.get_evaluation_dict()
+     l1.save_dag_plot(CAUSAL_DIR / f"l1_dag_{company}.png")
+ 
+-    df_dml = df_real[DML_FEATURES + [treatment, target]].dropna(subset=[treatment, target])
++    df_dml = df_real[df_real.Company.isin(SEC_TICKERS)][DML_FEATURES + [treatment, target]].dropna(subset=[treatment, target])
+     l2 = DoubleMLPipeline(df_dml, treatment, target, DML_FEATURES)
+     l2.fit_linear_dml().fit_causal_forest()
+     l2_eval = l2.get_evaluation_dict()
+@@ -1789,6 +1890,7 @@
+ }
+ 
+ ENGINE_ORDER = ["commercial", "persistence", "operating", "macro"]
++DECISION_LIBRARY.update(meridian_engine.build_decisions())
+ 
+ # Registered here (rather than inline in TOOLS above) because its enum needs
+ # DECISION_LIBRARY, which isn't defined yet at that point in the file.
+@@ -1814,37 +1916,63 @@
+         },
+     }, "required": ["decision_type", "payload"]}}})
+ 
+-def replay_workspace(step_ids: List[str]) -> dict:
+-    """Rebuilds final state by replaying every decision in order through the
+-    real engines + cascade propagation edges. This is the 'replay' half of
+-    the event-sourcing model — nothing is memoized, so an edit anywhere in
+-    the stack is automatically consistent."""
++TOOLS.append({"type": "function", "function": {
++    "name": "run_meridian_scenario",
++    "description": ("Forward scenario for the ingested business: a no-change forecast plus the effect of moves, month by month, "
++                    "with a range and a confidence level. moves is a list of {type, payload}; an empty list gives the no-change forecast. "
++                    "Moves: " + ", ".join(meridian_engine.MOVE_CATALOG) + ". Read the numbers from the result; never compute them yourself."),
++    "parameters": {"type": "object", "properties": {
++        "company": {"type": "string", "description": "Entity name, e.g. the consolidated business. Optional when only one is ingested."},
++        "horizon_months": {"type": "integer", "default": 3},
++        "moves": {"type": "array", "items": {"type": "object", "properties": {
++            "type": {"type": "string", "enum": list(meridian_engine.MOVE_CATALOG)},
++            "payload": {"type": "object"}}, "required": ["type"]}}}}}})
++TOOLS.append({"type": "function", "function": {
++    "name": "explain_drivers",
++    "description": ("Exact split of a margin change over recent months by cost category, and a check of a stated belief against the data. "
++                    "Beliefs: " + ", ".join(meridian_engine.BELIEFS) + ". Says so when the data cannot test a belief."),
++    "parameters": {"type": "object", "properties": {
++        "company": {"type": "string"}, "metric": {"type": "string", "enum": ["GrossMargin_pct", "OpMargin_pct"], "default": "GrossMargin_pct"},
++        "months_back": {"type": "integer", "default": 5}, "belief": {"type": "string", "enum": list(meridian_engine.BELIEFS)}}}}})
++
++
++def _replay_core(steps: List[Tuple[str, str, dict]], force: bool = False) -> dict:
++    """Pure replay of (step_id, decision_type, payload) tuples through the engines and cascade edges.
++    A "baseline" step seeds engine inputs from a company's real numbers (otherwise every replay starts from
++    SaaS defaults). Decisions may also carry side effects on a second engine. The state hash covers the
++    CONTENT of the steps, so the same inputs always give the same hash."""
+     engine_inputs = {e: {} for e in ENGINE_ORDER}
+     changelog = []
+-    with _wdb() as conn:
+-        for step_id in step_ids:
+-            row = conn.execute("SELECT type, payload FROM step_cache WHERE step_id=?", (step_id,)).fetchone()
+-            if not row:
+-                changelog.append(f"{step_id}: <missing from step_cache>")
+-                continue
+-            dtype, payload = row["type"], json.loads(row["payload"])
+-            tmpl = DECISION_LIBRARY.get(dtype)
+-            if not tmpl:
+-                changelog.append(f"{step_id}: unknown decision type '{dtype}', skipped")
+-                continue
+-            eng = tmpl["engine"]
+-            accepted = set(inspect.signature(tmpl["apply"]).parameters.keys()) - {"b"}
+-            clean_payload = {k: v for k, v in payload.items() if k in accepted}
+-            dropped = sorted(k for k in payload if k not in accepted)
+-            try:
+-                engine_inputs[eng] = tmpl["apply"](engine_inputs[eng], **clean_payload)
+-            except Exception as e:
+-                changelog.append(f"{step_id}: failed to apply '{dtype}' ({e}); step skipped")
+-                continue
+-            note = tmpl["label"](clean_payload)
+-            if dropped:
+-                note += f"  [ignored invalid field(s): {', '.join(dropped)}]"
+-            changelog.append(f"{step_id}: {note}")
++    for step_id, dtype, payload in steps:
++        if dtype == "baseline":
++            for eng, vals in (payload.get("engine_inputs") or {}).items():
++                if eng in engine_inputs:
++                    engine_inputs[eng] = {**engine_inputs[eng], **vals}
++            changelog.append(f"{step_id}: baseline set from {payload.get('meta', {}).get('basis', 'company data')}")
++            continue
++        tmpl = DECISION_LIBRARY.get(dtype)
++        if not tmpl:
++            changelog.append(f"{step_id}: unknown decision type '{dtype}', skipped")
++            continue
++        eng = tmpl["engine"]
++        accepted = set(inspect.signature(tmpl["apply"]).parameters.keys()) - {"b"}
++        clean_payload = {k: v for k, v in payload.items() if k in accepted}
++        extra_ok = set()
++        for se in tmpl.get("side_effects", []):
++            extra_ok |= set(inspect.signature(se["apply"]).parameters.keys()) - {"b"}
++        dropped = sorted(k for k in payload if k not in accepted and k not in extra_ok)
++        try:
++            engine_inputs[eng] = tmpl["apply"](engine_inputs[eng], **clean_payload)
++            for se in tmpl.get("side_effects", []):
++                se_ok = set(inspect.signature(se["apply"]).parameters.keys()) - {"b"}
++                engine_inputs[se["engine"]] = se["apply"](engine_inputs[se["engine"]], **{k: v for k, v in payload.items() if k in se_ok})
++        except Exception as e:
++            changelog.append(f"{step_id}: failed to apply '{dtype}' ({e}); step skipped")
++            continue
++        note = tmpl["label"](clean_payload)
++        if dropped:
++            note += f"  [ignored invalid field(s): {', '.join(dropped)}]"
++        changelog.append(f"{step_id}: {note}")
+ 
+     outputs = {}
+     for eng in ENGINE_ORDER:
+@@ -1856,11 +1984,35 @@
+                         engine_inputs[eng][d_k] = xfm(float(val))
+                     except Exception:
+                         pass
+-        outputs[eng] = run_engine(eng, engine_inputs[eng])
++        outputs[eng] = run_engine(eng, engine_inputs[eng], force)
+ 
+     metrics = {eng: outputs[eng].get("outputs", {}) for eng in ENGINE_ORDER}
+-    state_hash = uuid.uuid5(uuid.NAMESPACE_DNS, json.dumps(step_ids)).hex[:12]
+-    return {"metrics": metrics, "engine_results": outputs, "changelog": changelog, "hash": state_hash}
++    canon = json.dumps([[t, pl] for _, t, pl in steps] + [meridian_engine.ENGINE_VERSION], sort_keys=True, default=str)
++    state_hash = hashlib.sha256(canon.encode()).hexdigest()[:12]
++    return {"metrics": metrics, "engine_results": outputs, "changelog": changelog, "hash": state_hash,
++            "engine_inputs": {e: dict(v) for e, v in engine_inputs.items()}}
++
++
++def replay_workspace(step_ids: List[str]) -> dict:
++    """Rebuilds final state by replaying every decision in order. Nothing is memoized, so an edit anywhere
++    in the stack is automatically consistent."""
++    steps, missing = [], []
++    with _wdb() as conn:
++        for step_id in step_ids:
++            row = conn.execute("SELECT type, payload FROM step_cache WHERE step_id=?", (step_id,)).fetchone()
++            if not row:
++                missing.append(f"{step_id}: <missing from step_cache>")
++                continue
++            steps.append((step_id, row["type"], json.loads(row["payload"])))
++    result = _replay_core(steps)
++    result["changelog"] = missing + result["changelog"]
++    return result
++
++
++def _step_type(step_id: str) -> Optional[str]:
++    with _wdb() as conn:
++        row = conn.execute("SELECT type FROM step_cache WHERE step_id=?", (step_id,)).fetchone()
++    return row["type"] if row else None
+ 
+ 
+ def get_latest_state(workspace_id: str) -> Optional[sqlite3.Row]:
+@@ -1933,6 +2085,11 @@
+                      (step_id, decision_type, json.dumps(payload), datetime.now().isoformat()))
+     step_ids = step_ids + [step_id]
+     result = replay_workspace(step_ids)
++    failed = [c for c in result["changelog"] if c.startswith(f"{step_id}:") and ("failed to apply" in c or "skipped" in c)]
++    if failed:  # do not record a decision that changed nothing and then report it as applied
++        with _wdb() as conn:
++            conn.execute("DELETE FROM step_cache WHERE step_id=?", (step_id,))
++        return {"error": failed[0].split(": ", 1)[1]}
+     rev = save_state(workspace_id, step_ids, result)
+     _record_decision_in_memory(workspace_id, decision_type, payload, result, rev)
+     return {"step_id": step_id, "revision": rev, **result}
+@@ -1956,14 +2113,26 @@
+                                           entities=entities)
+         metrics = result.get("metrics") or {}
+         flat = [f"{engine}.{k}={v}" for engine, outputs in metrics.items() for k, v in list(outputs.items())[:3]]
+-        outcome_content = f"Result of '{label}': " + ", ".join(flat) if flat else f"Result of '{label}' applied."
+-        outcome_node = memory.add_event("outcome", outcome_content, attributes={"revision": revision})
+-        memory.add_causal_edge(decision_node, outcome_node, weight=1.0, source="ground_truth")
++        # This outcome is what the ENGINES SIMULATED, not something that happened. It is labelled and edged as
++        # "simulated" so the memory never mistakes a model's output for an observed result. Observed results are
++        # written later by _record_observed_outcome, when the next data run is compared with the decision.
++        outcome_content = f"Simulated result of '{label}': " + ", ".join(flat) if flat else f"Simulated result of '{label}' applied."
++        outcome_node = memory.add_event("outcome", outcome_content, attributes={"revision": revision, "origin": "simulated"})
++        memory.add_causal_edge(decision_node, outcome_node, weight=0.6, source="simulated")
+     except Exception:
+         # Memory is best-effort — never let a memory-write failure break the
+         # actual decision that was already committed to the workspace.
+         traceback.print_exc()
+ 
++def _record_observed_outcome(workspace_id: str, label: str, text: str, revision: Optional[int] = None) -> None:
++    """What actually happened after a decision: the one place a ground-truth causal edge is honest."""
++    memory = _get_ws_memory(workspace_id)
++    node = memory.add_event("outcome", f"Observed result of '{label}': {text}", attributes={"origin": "observed", "revision": revision},
++                            entities=_extract_known_entities(label))
++    decisions = [n for n in memory.nodes.values() if n.node_type == "decision" and label in n.content]
++    if decisions:
++        memory.add_causal_edge(decisions[-1].id, node, weight=1.0, source="ground_truth")
++
+ def edit_decision(workspace_id: str, step_id: str, new_payload: dict) -> dict:
+     """Pop-to / replay per the spec: the edited step keeps its position in the
+     stack, but every downstream step is recomputed against the new upstream
+@@ -1974,6 +2143,8 @@
+     step_ids = json.loads(state["step_ids"])
+     if step_id not in step_ids:
+         return {"error": f"Step '{step_id}' is not in the current stack"}
++    if _step_type(step_id) == "baseline":
++        return {"error": "The baseline step cannot be edited; ingest new data and create a new workspace instead"}
+     with _wdb() as conn:
+         conn.execute("UPDATE step_cache SET payload=? WHERE step_id=?", (json.dumps(new_payload), step_id))
+     result = replay_workspace(step_ids)
+@@ -1988,6 +2159,8 @@
+     step_ids = json.loads(state["step_ids"])
+     if step_id not in step_ids:
+         return {"error": f"Step '{step_id}' is not in the current stack"}
++    if _step_type(step_id) == "baseline":
++        return {"error": "The baseline step cannot be removed; it is what anchors the workspace to the business"}
+     step_ids = step_ids[:step_ids.index(step_id)]
+     result = replay_workspace(step_ids)
+     rev = save_state(workspace_id, step_ids, result)
+@@ -2152,6 +2325,7 @@
+     engine: str
+     inputs: dict
+     force: bool = False
++    override_reason: Optional[str] = None   # required when force is true; hard guardrails can never be forced
+ 
+ class CausalReq(BaseModel):
+     level: str = "level_1"
+@@ -2209,6 +2383,13 @@
+                     allow_methods=["*"], allow_headers=["*"])
+ app.mount("/static/causal", StaticFiles(directory=str(CAUSAL_DIR)), name="causal_plots")
+ 
++import meridian_api
++MERIDIAN = meridian_api.install(app, meridian_api.Context(
++    db_path=MERIDIAN_DB, csv_dir=CSV_DIR, get_df_real=lambda: df_real, set_df_real=_set_df_real,
++    refresh_companies=_refresh_company_vocab, reset_sql=reset_sql_conn, replay_core=_replay_core,
++    create_workspace=create_workspace, wdb=_wdb, chat=chat, record_observed=_record_observed_outcome,
++    groq_ready=lambda: _groq_client is not None, decision_library=DECISION_LIBRARY))
++
+ 
+ @app.get("/")
+ def root():
+@@ -2233,6 +2414,8 @@
+         "sql_tables": [v["table_name"] for v in generate_csv_metadata().values()],
+         "faiss_chunks": len(_faiss_chunks), "guide_chunks": len(_guide_chunks),
+         "groq_configured": _groq_client is not None,
++        "warnings": ([] if _groq_client is not None else ["GROQ_API_KEY is not set: /chat and /cxo/ask are disabled; engines, scenarios and workspaces still work"]),
++        "meridian": MERIDIAN.status() if MERIDIAN is not None else None,
+         "optional_deps": {"dowhy": DOWHY_OK, "econml": ECONML_OK, "gcastle": GCASTLE_OK,
+                            "tigramite": TIGRAMITE_OK, "faiss": FAISS_OK, "ddgs": DDGS_OK},
+     }
+@@ -2243,6 +2426,10 @@
+ 
+ @app.post("/engine")
+ def engine_ep(req: EngineReq):
++    if req.force and not (req.override_reason or "").strip():
++        raise HTTPException(status_code=400, detail="force requires an override_reason, which is logged")
++    if req.force and MERIDIAN is not None:
++        MERIDIAN.log_override("engine", req.override_reason, {"engine": req.engine, "inputs": req.inputs})
+     return run_engine(req.engine, req.inputs, req.force)
+ 
+ @app.post("/causal")
+@@ -2461,7 +2648,7 @@
+ 
+ if __name__ == "__main__":
+     import uvicorn
+-    port = int(os.environ.get("PORT", 8000))
++    port = int(os.environ.get("PORT", 8001))   # 8001 so this can run beside AnsimusAi.data on 8000
+     print(f"\n🚀 RevOps Causal Intelligence API starting on http://localhost:{port}")
+     print(f"📖 Docs: http://localhost:{port}/docs\n")
+     uvicorn.run(app, host="0.0.0.0", port=port)
+\ No newline at end of file
