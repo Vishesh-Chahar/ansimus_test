@@ -520,3 +520,15 @@ button:disabled{opacity:.55;cursor:default}
 /* explanatory lines under the scenarios (how a size was set, why the engine rates it as it does) */
 .ax-sizing{font-size:13px;line-height:1.5;color:var(--muted,#5b6678);margin:10px 0 0}
 .ax-sizing b{color:inherit;font-weight:600}
+
+/* "What it takes": cells share the width equally and long text wraps; an earlier auto-sized grid let one long sentence starve its neighbours */
+.ax-meta4{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:12px;margin-top:12px;align-items:start}
+.ax-meta4>div{background:var(--pale);border-radius:6px;padding:8px 12px;font-size:14px;min-width:0;overflow-wrap:anywhere}
+.ax-meta4>div.wide{background:var(--warm)}
+.ax-meta4 small{display:block;font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;font-weight:700;color:var(--blue);margin-bottom:3px}
+.ax-meta4 .wide small{color:#8A4B08}
+.ax-meta4 b{color:var(--navy);font-size:15px;font-weight:700}
+.ax-ppt>div{min-width:0;overflow-wrap:anywhere}
+.ax-list{margin:2px 0 0;padding-left:16px}
+.ax-list li{margin:2px 0;line-height:1.4}
+.ax-none{color:var(--muted)}

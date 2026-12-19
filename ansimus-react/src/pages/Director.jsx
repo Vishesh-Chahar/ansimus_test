@@ -12,6 +12,9 @@ import { session, loadPack, rerunScenario, recordCommitment } from "../api/live"
    scenario engine, the engine's confidence, the ranking, what each option takes, and how it touches the other functions. */
 
 const cap = (c) => (c ? c[0].toUpperCase() + c.slice(1) : "");
+/* the move catalogue uses "None" as a placeholder; a list of requirements shows one bullet per real item and never the placeholder */
+const real = (a) => (a || []).filter((x) => x && x.trim() && x.trim().toLowerCase() != "none");
+const List = ({ items }) => { const v = real(items); return v.length ? <ul className="ax-list">{v.map((x, i) => <li key={i}>{x}</li>)}</ul> : <span className="ax-none">Nothing new</span>; };
 /* the tracking screens (Commitments, "How it is playing out") still use the earlier option keys; options without one fall back to a generic tracker */
 const LEGACY = { hold: "hold", steel: "steel", both: "opsBoth", second: "second", costs: "costFirst", every: "joint", admin: "admin" };
 
@@ -68,7 +71,7 @@ function Across({ pack, lastPeriod }) {
       <div className="ax-tablewrap"><table className="ax-t">
         <thead><tr><th>Owner</th><th className="l">Their move</th><th className="l">Who it needs</th><th className="l">First effect</th><th>Run alone</th></tr></thead>
         <tbody>
-          {A.parts.map((p, i) => <tr key={i}><td><b>{p.owner}</b></td><td className="l">{p.move}</td><td className="l">{p.requires.people.join("; ")}</td><td className="l">{p.requires.first_effect}</td><td className={p.effect_000s < 0 ? "neg" : ""}>{sg(p.effect_000s, rs)}</td></tr>)}
+          {A.parts.map((p, i) => <tr key={i}><td><b>{p.owner}</b></td><td className="l">{p.move}</td><td className="l">{real(p.requires.people).join("; ")}</td><td className="l">{p.requires.first_effect}</td><td className={p.effect_000s < 0 ? "neg" : ""}>{sg(p.effect_000s, rs)}</td></tr>)}
           <tr><td><b>Added up</b></td><td className="l" colSpan={3}>The separate results added together</td><td><b>{sg(A.added_up_000s, rs)}</b></td></tr>
           <tr className="sel"><td><b>Run together</b></td><td className="l" colSpan={3}>The same moves in one simulation, with overlaps netted</td><td><b>{sg(A.run_together_000s, rs)}</b></td></tr>
           <tr><td><b>Counted twice</b></td><td className="l" colSpan={3}>{A.overlap_material ? "What the board would have been promised and not received" : "Small: the engine finds these moves barely overlap"}</td><td className={A.overlap_material ? "neg" : ""}><b>{rs(A.counted_twice_000s)}{A.counted_twice_pct_of_joint != null ? " (" + n0(A.counted_twice_pct_of_joint, 1) + "%)" : ""}</b></td></tr>
@@ -169,14 +172,15 @@ export function DirectorView({ chair, pack }) {
         <div className="ax-takes">
           <div className="ax-takes-h"><b>What it takes.</b> {ss.name}</div>
           {q ? (<>
-            <div className="ax-ppt"><div><small>People</small>{q.people.join("; ")}</div><div><small>Process</small>{q.process.join("; ")}</div><div><small>Technology and data</small>{q.technology.join("; ")}</div></div>
-            <div className="ax-meta3">
+            <div className="ax-ppt"><div><small>People</small><List items={q.people} /></div><div><small>Process</small><List items={q.process} /></div><div><small>Technology and data</small><List items={q.technology} /></div></div>
+            <div className="ax-meta4">
               <div><small>First effect</small><b>{q.first_effect}</b></div>
-              {q.effort ? <div><small>Effort</small><b>{q.effort}</b></div> : <div><small>Cost</small><b>{q.cost_note.join("; ")}</b></div>}
-              <div className="wide"><small>What you give up</small><span>{q.gives_up.join(" ")}</span></div>
+              {q.effort && <div><small>Effort</small><b>{q.effort}</b></div>}
+              <div><small>What it costs</small><List items={q.cost_note} /></div>
+              <div className="wide"><small>What you give up</small><List items={q.gives_up} /></div>
             </div>
           </>) : (
-            <div className="ax-meta3"><div className="wide"><small>What it costs</small><span>{pack.metric.unit} reaches {fm(base.final[key])} by {lastPeriod}, and operating income {rs(base.final.OperatingIncome_000s)} a month.</span></div></div>
+            <div className="ax-meta4"><div className="wide"><small>What it costs</small><span>{pack.metric.unit} reaches {fm(base.final[key])} by {lastPeriod}, and operating income {rs(base.final.OperatingIncome_000s)} a month.</span></div></div>
           )}
         </div>
 
@@ -215,7 +219,7 @@ export function DirectorView({ chair, pack }) {
           <div className="ax-tablewrap"><table className="ax-t">
             <thead><tr><th>Option</th><th>Operating income, {lastPeriod}</th><th className="l">Confidence</th><th className="l">First effect</th><th className="l">Who it needs</th><th className="l">What you give up</th></tr></thead>
             <tbody>{S.map((s, i) => { if (s.kind == "rejected") return null;
-              return <tr key={i}><td><b>{s.name}</b></td><td>{rs(s.final.OperatingIncome_000s)}{i ? <><br /><span style={{ fontSize: 12, color: "var(--muted)" }}>{sg(s.delta.OperatingIncome_000s, rs)}</span></> : null}</td><td className="l">{i ? cap(s.confidence) : ""}</td><td className="l">{s.requires ? s.requires.first_effect : ""}</td><td className="l">{s.requires ? s.requires.owners.join(", ") : ""}</td><td className="l">{s.requires ? s.requires.gives_up.join(" ") : ""}</td></tr>; })}</tbody>
+              return <tr key={i}><td><b>{s.name}</b></td><td>{rs(s.final.OperatingIncome_000s)}{i ? <><br /><span style={{ fontSize: 12, color: "var(--muted)" }}>{sg(s.delta.OperatingIncome_000s, rs)}</span></> : null}</td><td className="l">{i ? cap(s.confidence) : ""}</td><td className="l">{s.requires ? s.requires.first_effect : ""}</td><td className="l">{s.requires ? s.requires.owners.join(", ") : ""}</td><td className="l">{s.requires ? real(s.requires.gives_up).join("; ") : ""}</td></tr>; })}</tbody>
           </table></div>
         </details>
         <AvoidBox items={pack.avoid} />
